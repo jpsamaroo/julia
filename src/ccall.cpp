@@ -1897,6 +1897,15 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     return retval;
 }
 
+extern "C" JL_DLLEXPORT uint64_t jl_get_gv_addr_impl(const char *name) {
+    auto addr = jl_ExecutionEngine->findUnmangledSymbol(StringRef(name));
+    if (!addr) {
+        consumeError(addr.takeError());
+        return 0;
+    }
+    return cantFail(addr.getAddress());
+}
+
 jl_cgval_t function_sig_t::emit_a_ccall(
         jl_codectx_t &ctx,
         const native_sym_arg_t &symarg,
@@ -2055,38 +2064,51 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             emit_error(ctx, "probecall doesn't support static pointers");
             return jl_cgval_t(ctx.builder.getContext());
         }
-        else if (symarg.f_lib != NULL) {
-            emit_error(ctx, "probecall doesn't support dynamic libraries");
-            return jl_cgval_t(ctx.builder.getContext());
-        }
         else {
             assert(symarg.f_name != NULL);
+
+            std::string operation;
+            if (symarg.f_lib == NULL)
+                operation = "call";
+            else
+                operation = symarg.f_lib;
+            bool do_query = false, do_call = false, probe_ret = false, semaphore_ret = false;
+            if (operation.compare("query") == 0)
+                do_query = true;
+            else if (operation.compare("call") == 0)
+                do_call = true;
+            else if (operation.compare("semaphore_ret") == 0)
+                probe_ret = true;
+            else if (operation.compare("probe_ret") == 0)
+                semaphore_ret = true;
+            else {
+                // TODO: Print out the invalid operation
+                emit_error(ctx, "invalid probecall operation");
+                return jl_cgval_t(ctx.builder.getContext());
+            }
+
             std::string fn_name = "jlprobe_";
             fn_name += symarg.f_name;
-            std::string fn_name_unique = fn_name + std::to_string(globalUniqueGeneratedNames++);
             std::string probe_name = fn_name + "_probe";
             std::string sema_name = fn_name + "_semaphore";
 
             Type *T_void = getVoidTy(ctx.builder.getContext());
-            ArrayRef<Type *> T_probe_args = makeArrayRef(fargt);
-            FunctionType *FT_call_probe = FunctionType::get(T_void, T_probe_args, false);
-            PointerType *T_pcall_probe = FT_call_probe->getPointerTo();
+            FunctionType *FT_call_probe;
+            if (do_call)
+                FT_call_probe = FunctionType::get(T_void, makeArrayRef(fargt), false);
+            else
+                FT_call_probe = FunctionType::get(getInt8Ty(ctx.builder.getContext()), false);
 
             // Generate probe or locate existing
             jl_probe_spec_t *spec = jl_probe_register(symarg.f_name);
 
-            Module *probemod = jl_Module;
-
-            // TODO: always_inline
+            std::string fn_name_unique = fn_name + std::to_string(globalUniqueGeneratedNames++);
             llvmf = Function::Create(FT_call_probe, GlobalValue::InternalLinkage,
-                                     fn_name_unique, probemod);
+                                     fn_name_unique, jl_Module);
             Function *F_llvmf = dyn_cast<Function>(llvmf);
             assert(F_llvmf);
             F_llvmf->addFnAttr(Attribute::AlwaysInline);
             BasicBlock *probe_entry_bb = BasicBlock::Create(ctx.builder.getContext(), "probe_entry", F_llvmf);
-            BasicBlock *sema_loaded_bb = BasicBlock::Create(ctx.builder.getContext(), "semaphore_loaded", F_llvmf);
-            BasicBlock *probe_loaded_bb = BasicBlock::Create(ctx.builder.getContext(), "probe_loaded", F_llvmf);
-            BasicBlock *probe_done_bb = BasicBlock::Create(ctx.builder.getContext(), "probe_done", F_llvmf);
             IRBuilder<> irbuilder(probe_entry_bb);
 
             // Generate the probe slot
@@ -2102,13 +2124,19 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             //Value *probegv = julia_pgv(ctx, probe_name.c_str(), (void *)probe_init);
             //Value *probegv = literal_pointer_val(ctx, (jl_value_t *)probe_init);
             Type *T_i64 = getInt64Ty(irbuilder.getContext());
-            Value *probegv = new GlobalVariable(*jl_Module, T_i64, false,
-                                                GlobalVariable::LinkOnceODRLinkage,
+            /*
+            Value *probegv;
+            if (jl_get_gv_addr_impl(probe_name.c_str())) {
+                probegv = literal_pointer_val(ctx, (jl_value_t *)jl_get_gv_addr_impl(probe_name.c_str()));
+            } else {
+                probegv = new GlobalVariable(*jl_Module, T_i64, true,
+                                                GlobalVariable::ExternalLinkage,
                                                 ConstantInt::get(T_i64, (uint64_t)probe_init), probe_name);
-            Value *probegv_ptr = irbuilder.CreateBitCast(probegv, T_pcall_probe->getPointerTo());
-            LoadInst *probe_val = irbuilder.CreateAlignedLoad(T_pcall_probe, probegv_ptr, Align(sizeof(void*)));
-            probe_val->setOrdering(AtomicOrdering::Unordered);
-            probe_val->setVolatile(true);
+            }
+            */
+            Value *probegv = new GlobalVariable(*jl_Module, T_i64, true,
+                                            GlobalVariable::WeakAnyLinkage,
+                                            ConstantInt::get(T_i64, (uint64_t)probe_init), probe_name);
 
             // Generate the semaphore slot
             //jl_value_t *sema_init;
@@ -2122,93 +2150,106 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             }
             //Value *semagv = julia_pgv(ctx, sema_name.c_str(), (void *)sema_init);
             //Value *semagv = literal_pointer_val(ctx, (jl_value_t *)sema_init);
-            Value *semagv = new GlobalVariable(*jl_Module, T_i64, false,
-                                               GlobalVariable::LinkOnceODRLinkage,
+            /*
+            Value *semagv;
+            if (jl_get_gv_addr_impl(sema_name.c_str())) {
+                semagv = literal_pointer_val(ctx, (jl_value_t *)jl_get_gv_addr_impl(sema_name.c_str()));
+            } else {
+                semagv = new GlobalVariable(*jl_Module, T_i64, true,
+                                               GlobalVariable::ExternalLinkage,
                                                ConstantInt::get(T_i64, (uint64_t)sema_init), sema_name);
-            Value *semagv_ptr = irbuilder.CreateBitCast(semagv, T_i64->getPointerTo());
-            LoadInst *sema_val = irbuilder.CreateAlignedLoad(T_i64, semagv_ptr, Align(sizeof(void*)));
-            sema_val->setOrdering(AtomicOrdering::Unordered);
-            sema_val->setVolatile(true);
-
-            // Check semaphore value is non-zero
-            irbuilder.CreateCondBr(irbuilder.CreateICmpSGT(sema_val, ConstantInt::get(T_i64, 0)), sema_loaded_bb, probe_done_bb);
-
-            // Increment semaphore
-            irbuilder.SetInsertPoint(sema_loaded_bb);
-            irbuilder.CreateAtomicRMW(AtomicRMWInst::Add, semagv_ptr, ConstantInt::get(T_i64, 1), Align(sizeof(void*)), AtomicOrdering::AcquireRelease);
-
-            // Check that probe is non-NULL
-            Value *probe_val_int = irbuilder.CreatePtrToInt(probe_val, T_i64);
-            irbuilder.CreateCondBr(irbuilder.CreateICmpEQ(probe_val_int, ConstantInt::get(T_i64, 0)), probe_done_bb, probe_loaded_bb);
-
-            // Call probe
-            irbuilder.SetInsertPoint(probe_loaded_bb);
-            assert(!sret);
-            std::vector<Value *> probe_args;
-            for (unsigned i = 0; i < nccallargs; i++) {
-                probe_args.push_back(&F_llvmf->arg_begin()[i]);
             }
-            irbuilder.CreateCall(FT_call_probe, probe_val, probe_args);
+            */
+            Value *semagv = new GlobalVariable(*jl_Module, T_i64, true,
+                                           GlobalVariable::WeakAnyLinkage,
+                                           ConstantInt::get(T_i64, (uint64_t)sema_init), sema_name);
 
-            // Emit STAPSDT note
-            // Ported from UProbes.jl/src/UProbes.jl
-            const char *usdt_provider = "jlprobe";
-            const char *usdt_name = symarg.f_name;
-            char *usdt_argstr = (char *)calloc(256, 1);
-            char *usdt_constr = (char *)calloc(256, 1);
-            int argstr_pos = 0;
-            int constr_pos = 0;
-            for (unsigned int i = 0; i < nccallargs; i++) {
-                // FIXME: Determine type and signedness
-                int issigned = 0;
-                argstr_pos += snprintf(usdt_argstr+argstr_pos, 256-argstr_pos, "%s%ld@$%d%s", issigned ? "-" : "", sizeof(/*T*/int), i, i == nccallargs-1 ? "" : " ");
-                assert(argstr_pos < 256);
-                constr_pos += snprintf(usdt_constr+constr_pos, 256-constr_pos, "nor%s", i == nccallargs-1 ? "" : ",");
-                assert(constr_pos < 256);
-            }
-            const char *note = "990:    nop\n"
-                               "        .pushsection .note.stapsdt,\"?\",\"note\"\n"
-                               "        .balign 4\n"
-                               "        .4byte 992f-991f, 994f-993f, 3\n"
-                               "991:    .asciz \"stapsdt\"\n"
-                               "992:    .balign 4\n"
-                               "993:    .%dbyte 990b\n"
-                               "        .%dbyte _.stapsdt.base\n"
-                               "        .%dbyte %s_%s_semaphore\n"
-                               "        .asciz \"%s\"\n"
-                               "        .asciz \"%s\"\n"
-                               "        .asciz \"%s\"\n"
-                               "994:    .balign 4\n"
-                               "        .popsection\n";
-            char *usdt_note = (char *)malloc(1024);
-            assert(snprintf(usdt_note, 1024, note,
-                            sizeof(void *),
-                            sizeof(void *),
-                            sizeof(void *), usdt_provider, usdt_name,
-                            usdt_provider,
-                            usdt_name,
-                            usdt_argstr) < 1024);
-            //Function *F_note = Function::Create(FT_call_probe, GlobalValue::InternalLinkage, fn_name + "_note", probemod);
-            //BasicBlock *note_entry_bb = BasicBlock::Create(ctx.builder.getContext(), "top", F_note);
-            //IRBuilder<> note_irbuilder(note_entry_bb);
-            auto iasm = InlineAsm::get(FT_call_probe, usdt_note, usdt_constr, true);
-            irbuilder.CreateCall(iasm, probe_args);
-            Value *stapsdt_basegv = new GlobalVariable(*jl_Module, getInt8Ty(irbuilder.getContext()), false,
-                                                       GlobalVariable::LinkOnceODRLinkage,
-                                                       Constant::getNullValue(getInt8Ty(irbuilder.getContext())), "_.stapsdt.base");
-            dyn_cast<GlobalVariable>(stapsdt_basegv)->setSection(".stapsdt.base");
+            if (do_query) {
+                Type *T_pi64 = T_i64->getPointerTo();
+                Type *T_ppi64 = T_pi64->getPointerTo();
+                // Load from global -> sema_addr
+                LoadInst *sema_val = irbuilder.CreateAlignedLoad(T_pi64, irbuilder.CreateBitCast(semagv, T_ppi64), Align(sizeof(void*)));
+                // Load from sema_addr -> sema value
+                sema_val = irbuilder.CreateAlignedLoad(T_i64, sema_val, Align(sizeof(void*)));
+                sema_val->setOrdering(AtomicOrdering::Unordered);
+                sema_val->setVolatile(true);
+                // Return true if semaphore is set
+                irbuilder.CreateRet(irbuilder.CreateZExt(irbuilder.CreateICmpNE(sema_val, ConstantInt::get(T_i64, 0)),
+                                                         getInt8Ty(ctx.builder.getContext())));
+            } else if (do_call) {
+                Type *T_call_probe = T_i64;
+                Type *T_pcall_probe = T_call_probe->getPointerTo();
+                Type *T_ppcall_probe = T_pcall_probe->getPointerTo();
+                // Load from global -> probe_addr
+                LoadInst *probe_val = irbuilder.CreateAlignedLoad(T_pcall_probe, irbuilder.CreateBitCast(probegv, T_ppcall_probe), Align(sizeof(void*)));
+                // Load from probe_addr -> payload
+                probe_val = irbuilder.CreateAlignedLoad(T_call_probe, probe_val, Align(sizeof(void*)));
+                probe_val->setOrdering(AtomicOrdering::Unordered);
+                probe_val->setVolatile(true);
 
-            irbuilder.CreateBr(probe_done_bb);
+                // Check that probe value is non-NULL
+                BasicBlock *probe_loaded_bb = BasicBlock::Create(ctx.builder.getContext(), "probe_loaded", F_llvmf);
+                BasicBlock *probe_done_bb = BasicBlock::Create(ctx.builder.getContext(), "probe_done", F_llvmf);
+                Value *probe_val_int = irbuilder.CreatePtrToInt(probe_val, T_i64);
+                irbuilder.CreateCondBr(irbuilder.CreateICmpEQ(probe_val_int, ConstantInt::get(T_i64, 0)), probe_done_bb, probe_loaded_bb);
 
-            // Decrement semaphore and return
-            irbuilder.SetInsertPoint(probe_done_bb);
-            irbuilder.CreateAtomicRMW(AtomicRMWInst::Sub, semagv_ptr, ConstantInt::get(T_i64, 1), Align(sizeof(void*)), AtomicOrdering::AcquireRelease);
-            irbuilder.CreateRetVoid();
+                // Call probe
+                irbuilder.SetInsertPoint(probe_loaded_bb);
+                assert(!sret);
+                std::vector<Value *> probe_args;
+                for (unsigned i = 0; i < nccallargs; i++) {
+                    probe_args.push_back(&F_llvmf->arg_begin()[i]);
+                }
+                irbuilder.CreateCall(FT_call_probe, irbuilder.CreateIntToPtr(probe_val, FT_call_probe->getPointerTo()), probe_args);
 
-            // Load probe and semaphore addresses into object
-            if (!jl_ExecutionEngine->getGlobalValueAddress(probe_name)) {
-                //jl_ExecutionEngine->addGlobalMapping(probe_name, (JITTargetAddress)spec->probe_addr);
-                //jl_ExecutionEngine->addGlobalMapping(sema_name, (JITTargetAddress)spec->semaphore_addr);
+                // Emit STAPSDT note
+                // Ported from UProbes.jl/src/UProbes.jl
+                const char *usdt_provider = "jlprobe";
+                const char *usdt_name = symarg.f_name;
+                char *usdt_argstr = (char *)calloc(256, 1);
+                char *usdt_constr = (char *)calloc(256, 1);
+                int argstr_pos = 0;
+                int constr_pos = 0;
+                for (unsigned int i = 0; i < nccallargs; i++) {
+                    // FIXME: Determine type and signedness
+                    int issigned = 0;
+                    argstr_pos += snprintf(usdt_argstr+argstr_pos, 256-argstr_pos, "%s%ld@$%d%s", issigned ? "-" : "", sizeof(/*T*/int), i, i == nccallargs-1 ? "" : " ");
+                    assert(argstr_pos < 256);
+                    constr_pos += snprintf(usdt_constr+constr_pos, 256-constr_pos, "nor%s", i == nccallargs-1 ? "" : ",");
+                    assert(constr_pos < 256);
+                }
+                const char *note = "990:    nop\n"
+                                   "        .pushsection .note.stapsdt,\"?\",\"note\"\n"
+                                   "        .balign 4\n"
+                                   "        .4byte 992f-991f, 994f-993f, 3\n"
+                                   "991:    .asciz \"stapsdt\"\n"
+                                   "992:    .balign 4\n"
+                                   "993:    .%dbyte 990b\n"
+                                   "        .%dbyte _.stapsdt.base\n"
+                                   "        .%dbyte %s_%s_semaphore\n"
+                                   "        .asciz \"%s\"\n"
+                                   "        .asciz \"%s\"\n"
+                                   "        .asciz \"%s\"\n"
+                                   "994:    .balign 4\n"
+                                   "        .popsection\n";
+                char *usdt_note = (char *)malloc(1024);
+                assert(snprintf(usdt_note, 1024, note,
+                                sizeof(void *),
+                                sizeof(void *),
+                                sizeof(void *), usdt_provider, usdt_name,
+                                usdt_provider,
+                                usdt_name,
+                                usdt_argstr) < 1024);
+                auto iasm = InlineAsm::get(FT_call_probe, usdt_note, usdt_constr, true);
+                irbuilder.CreateCall(iasm, probe_args);
+                Value *stapsdt_basegv = new GlobalVariable(*jl_Module, getInt8Ty(irbuilder.getContext()), false,
+                                                           GlobalVariable::LinkOnceODRLinkage,
+                                                           Constant::getNullValue(getInt8Ty(irbuilder.getContext())), "_.stapsdt.base");
+                dyn_cast<GlobalVariable>(stapsdt_basegv)->setSection(".stapsdt.base");
+
+                irbuilder.CreateBr(probe_done_bb);
+                irbuilder.SetInsertPoint(probe_done_bb);
+                irbuilder.CreateRetVoid();
             }
         }
     }
