@@ -16,6 +16,8 @@ extern "C" {
 int jl_n_markthreads;
 // Number of GC threads that may run concurrent sweeping (0 or 1)
 int jl_n_sweepthreads;
+// Number of GC threads that may run finalizers (0 or 1)
+int jl_n_finalizerthreads;
 // Number of threads currently running the GC mark-loop
 _Atomic(int) gc_n_threads_marking;
 // Number of threads sweeping
@@ -33,6 +35,8 @@ uv_cond_t gc_threads_cond;
 uv_sem_t gc_sweep_assists_needed;
 // Mutex used to coordinate entry of GC threads in the mark loop
 uv_mutex_t gc_queue_observer_lock;
+// To indicate whether finalizers are pending
+uv_sem_t gc_finalizers_pending;
 
 // Linked list of callback functions
 
@@ -427,7 +431,7 @@ JL_DLLEXPORT void jl_gc_init_finalizer_rng_state(void)
     jl_rng_split(finalizer_rngState, jl_current_task->rngState);
 }
 
-static void run_finalizers(jl_task_t *ct, int finalizers_thread)
+JL_DLLEXPORT void jl_gc_run_finalizers(jl_task_t *ct, int finalizers_thread)
 {
     // Racy fast path:
     // The race here should be OK since the race can only happen if
@@ -465,11 +469,15 @@ static void run_finalizers(jl_task_t *ct, int finalizers_thread)
 
 JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
 {
-    if (ct == NULL)
-        ct = jl_current_task;
-    jl_ptls_t ptls = ct->ptls;
-    if (!ptls->in_finalizer && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0) {
-        run_finalizers(ct, 0);
+    if (jl_n_finalizerthreads)
+        uv_sem_post(&gc_finalizers_pending);
+    else {
+        if (ct == NULL)
+            ct = jl_current_task;
+        jl_ptls_t ptls = ct->ptls;
+        if (!ptls->in_finalizer && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0) {
+            jl_gc_run_finalizers(ct, 0);
+        }
     }
 }
 
@@ -560,7 +568,10 @@ void jl_gc_run_all_finalizers(jl_task_t *ct)
     }
     // unlock here because `run_finalizers` locks this
     JL_UNLOCK_NOGC(&finalizers_lock);
-    run_finalizers(ct, 1);
+    if (jl_n_finalizerthreads)
+        uv_sem_post(&gc_finalizers_pending);
+    else
+        jl_gc_run_finalizers(ct, 1);
 }
 
 void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
@@ -3715,7 +3726,10 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     // or wait for finalizers on other threads without dead lock).
     if (!ptls->finalizers_inhibited && ptls->locks.len == 0) {
         JL_TIMING(GC, GC_Finalizers);
-        run_finalizers(ct, 0);
+        if (jl_n_finalizerthreads)
+            uv_sem_post(&gc_finalizers_pending);
+        else
+            jl_gc_run_finalizers(ct, 0);
     }
     JL_PROBE_GC_FINALIZER();
 
@@ -3807,6 +3821,7 @@ void jl_gc_init(void)
     uv_cond_init(&gc_threads_cond);
     uv_sem_init(&gc_sweep_assists_needed, 0);
     uv_mutex_init(&gc_queue_observer_lock);
+    uv_sem_init(&gc_finalizers_pending, 0);
 
     jl_gc_init_page();
     jl_gc_debug_init();

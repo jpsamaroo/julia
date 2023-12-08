@@ -627,6 +627,7 @@ JL_DLLEXPORT const int jl_tls_elf_support = 0;
 
 extern int jl_n_markthreads;
 extern int jl_n_sweepthreads;
+extern int jl_n_finalizerthreads;
 extern int gc_first_tid;
 
 // interface to Julia; sets up to make the runtime thread-safe
@@ -684,6 +685,8 @@ void jl_init_threading(void)
     int cpu = jl_cpu_threads();
     jl_n_markthreads = jl_options.nmarkthreads - 1;
     jl_n_sweepthreads = jl_options.nsweepthreads;
+    // FIXME: jl_n_finalizerthreads = jl_options.nfinalizerthreads;
+    jl_n_finalizerthreads = 1;
     if (jl_n_markthreads == -1) { // --gcthreads not specified
         if ((cp = getenv(NUM_GC_THREADS_NAME))) { // ENV[NUM_GC_THREADS_NAME] specified
             errno = 0;
@@ -721,10 +724,10 @@ void jl_init_threading(void)
     // warn the user if they try to run with a number
     // of GC threads which is larger than the number
     // of physical cores
-    if (jl_n_markthreads + 1 > cpu) {
-        jl_safe_printf("WARNING: running Julia with %d GC threads on %d CPU cores\n", jl_n_markthreads + 1, cpu);
+    int16_t ngcthreads = jl_n_markthreads + jl_n_sweepthreads + jl_n_finalizerthreads;
+    if (ngcthreads > cpu) {
+        jl_safe_printf("WARNING: running Julia with %d GC threads on %d CPU cores\n", ngcthreads, cpu);
     }
-    int16_t ngcthreads = jl_n_markthreads + jl_n_sweepthreads;
 
     jl_all_tls_states_size = nthreads + nthreadsi + ngcthreads;
     jl_n_threads_per_pool = (int*)malloc_s(2 * sizeof(int));
@@ -777,12 +780,14 @@ void jl_start_threads(void)
 
     // GC/System threads need to be after the worker threads.
     int nworker_threads = nthreads - ngcthreads;
-
+    int nmark_threads = ngcthreads - (jl_n_sweepthreads + jl_n_finalizerthreads);
+    printf("Init threading: %d total, %d GC total, %d worker, %d mark, %d sweep, %d finalizer\n", nthreads, ngcthreads, nworker_threads, nmark_threads, jl_n_sweepthreads, jl_n_finalizerthreads);
     for (i = 1; i < nthreads; ++i) {
         jl_threadarg_t *t = (jl_threadarg_t *)malloc_s(sizeof(jl_threadarg_t)); // ownership will be passed to the thread
         t->tid = i;
         t->barrier = &thread_init_done;
         if (i < nworker_threads) {
+            printf("Worker thread: %d\n", i);
             uv_thread_create(&uvtid, jl_threadfun, t);
             if (exclusive) {
                 mask[i] = 1;
@@ -790,11 +795,28 @@ void jl_start_threads(void)
                 mask[i] = 0;
             }
         }
-        else if (i == nthreads - 1 && jl_n_sweepthreads == 1) {
-            uv_thread_create(&uvtid, jl_concurrent_gc_threadfun, t);
+        else if (i < (nthreads - (jl_n_sweepthreads + jl_n_finalizerthreads))) {
+            printf("Mark thread: %d\n", i);
+            uv_thread_create(&uvtid, jl_parallel_gc_threadfun, t);
         }
         else {
-            uv_thread_create(&uvtid, jl_parallel_gc_threadfun, t);
+            assert(jl_n_sweepthreads <= 1);
+            assert(jl_n_finalizerthreads <= 1);
+            int sweepthread_idx = nthreads - jl_n_finalizerthreads - 1;
+            int finalizerthread_idx = nthreads - 1;
+            printf("Sweep idx: %d, finalizer idx: %d\n", sweepthread_idx, finalizerthread_idx);
+            if (jl_n_sweepthreads && (i == sweepthread_idx)) {
+                printf("Sweep thread: %d\n", i);
+                uv_thread_create(&uvtid, jl_concurrent_gc_threadfun, t);
+            }
+            else if (jl_n_finalizerthreads && (i == finalizerthread_idx)) {
+                printf("Finalizer thread: %d\n", i);
+                uv_thread_create(&uvtid, jl_finalizer_gc_threadfun, t);
+            }
+            else {
+                printf("BAD THREAD: %d\n", i);
+                abort();
+            }
         }
         uv_thread_detach(&uvtid);
     }
