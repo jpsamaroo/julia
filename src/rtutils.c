@@ -279,6 +279,10 @@ JL_DLLEXPORT void jl_eh_restore_state(jl_handler_t *eh)
         jl_atomic_store_release(&ct->ptls->gc_state, eh->gc_state);
     if (!eh->gc_state)
         jl_gc_safepoint_(ct->ptls);
+    //int inthand = jl_want_interrupt_handler();
+    //printf("Checking deferral (jl_eh_restore_state) %d...\n", inthand);
+    //if (jl_want_interrupt_handler())
+    //    jl_schedule_interrupt_handler();
     if (old_defer_signal && !eh->defer_signal)
         jl_sigint_safepoint(ct->ptls);
     if (jl_atomic_load_relaxed(&jl_gc_have_pending_finalizers) &&

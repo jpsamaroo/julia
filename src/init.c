@@ -247,6 +247,8 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NOTSAFEPOINT_ENTER
     jl_task_t *ct = jl_get_current_task();
 
     if (ct) {
+        if (jl_interrupt_handler_condition)
+            jl_close_uv((uv_handle_t *)jl_interrupt_handler_condition);
         if (exitcode == 0)
             jl_write_compiler_output();
         // we are about to start tearing everything down, so lets try not to get
